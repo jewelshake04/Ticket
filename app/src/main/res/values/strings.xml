@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">Shohoz Print</string>
+    <string name="site_url">https://agents.shohoz.com</string>
+    <!-- আপনার ফোনে Termux-এ চলা print_server.py যে পোর্টে চলছে -->
+    <string name="print_server_url">http://127.0.0.1:8085</string>
+</resources>
