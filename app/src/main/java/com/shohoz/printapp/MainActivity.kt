@@ -3,13 +3,12 @@ package com.shohoz.printapp
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.pdf.PdfDocument
 import android.os.Bundle
-import android.os.CancellationSignal
-import android.os.ParcelFileDescriptor
-import android.print.PageRange
-import android.print.PrintAttributes
-import android.print.PrintDocumentAdapter
-import android.print.PrintDocumentInfo
+import android.view.View
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
@@ -28,6 +27,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 
 /**
@@ -167,66 +167,76 @@ class MainActivity : AppCompatActivity() {
     /**
      * WebView-তে বর্তমানে দেখানো পেজটাকে (টিকিট) সরাসরি PDF-এ রেন্ডার করে
      * কোনো সিস্টেম প্রিন্ট ডায়ালগ না দেখিয়ে সরাসরি লোকাল প্রিন্ট সার্ভারে পাঠায়।
+     *
+     * নোট: Android এর PrintDocumentAdapter.LayoutResultCallback/WriteResultCallback
+     * ক্লাসদুটো অ্যাপ কোড থেকে সরাসরি তৈরি করা যায় না (এগুলো শুধু সিস্টেম প্রিন্ট
+     * ফ্রেমওয়ার্কের জন্য সংরক্ষিত)। তাই এখানে বদলে WebView-এর কনটেন্ট সরাসরি একটা
+     * Canvas/Bitmap-এ এঁকে, তারপর android.graphics.pdf.PdfDocument দিয়ে PDF বানানো হচ্ছে।
      */
     private fun autoPrintCurrentPage() {
         setStatus("টিকিট থেকে প্রিন্ট ফাইল তৈরি হচ্ছে...")
-        val jobName = "shohoz_ticket_${System.currentTimeMillis()}"
-        val adapter = webView.createPrintDocumentAdapter(jobName)
+        webView.evaluateJavascript("document.documentElement.scrollHeight.toString()") { heightResult ->
+            val cssHeight = heightResult?.trim('"')?.toDoubleOrNull() ?: 0.0
+            val density = resources.displayMetrics.density
+            val fullHeightPx = if (cssHeight > 0) (cssHeight * density).toInt() else webView.contentHeight
+            runOnUiThread {
+                renderWebViewToPdfAndSend(fullHeightPx)
+            }
+        }
+    }
 
-        val attributes = PrintAttributes.Builder()
-            .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
-            .setResolution(PrintAttributes.Resolution("pdf", "pdf", 300, 300))
-            .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
-            .build()
+    private fun renderWebViewToPdfAndSend(fullHeightPx: Int) {
+        val originalHeight = webView.layoutParams.height
+        var bitmap: Bitmap? = null
+        try {
+            val width = webView.width
+            val height = if (fullHeightPx > 0) fullHeightPx else webView.height
 
-        adapter.onLayout(null, attributes, null, object : PrintDocumentAdapter.LayoutResultCallback() {
-            override fun onLayoutFinished(info: PrintDocumentInfo?, changed: Boolean) {
-                try {
-                    val outFile = File(cacheDir, "$jobName.pdf")
-                    val pfd = ParcelFileDescriptor.open(
-                        outFile,
-                        ParcelFileDescriptor.MODE_CREATE or
-                            ParcelFileDescriptor.MODE_WRITE_ONLY or
-                            ParcelFileDescriptor.MODE_TRUNCATE
-                    )
-                    adapter.onWrite(
-                        arrayOf(PageRange.ALL_PAGES),
-                        pfd,
-                        CancellationSignal(),
-                        object : PrintDocumentAdapter.WriteResultCallback() {
-                            override fun onWriteFinished(pages: Array<out PageRange>?) {
-                                try {
-                                    pfd.close()
-                                } catch (_: Exception) {
-                                }
-                                try {
-                                    val bytes = outFile.readBytes()
-                                    sendPdfToPrinter(bytes, "$jobName.pdf")
-                                } catch (e: Exception) {
-                                    setStatus("PDF পড়তে সমস্যা: ${e.message}")
-                                } finally {
-                                    outFile.delete()
-                                }
-                            }
-
-                            override fun onWriteFailed(error: CharSequence?) {
-                                setStatus("প্রিন্ট ফাইল তৈরি ব্যর্থ: $error")
-                            }
-                        }
-                    )
-                } catch (e: Exception) {
-                    setStatus("প্রিন্ট প্রস্তুতিতে সমস্যা: ${e.message}")
-                }
+            if (width <= 0 || height <= 0) {
+                setStatus("পেজ এখনো প্রস্তুত না, একটু পরে আবার চেষ্টা করুন।")
+                return
             }
 
-            override fun onLayoutFailed(error: CharSequence?) {
-                setStatus("পেজ লেআউট ব্যর্থ: $error")
-            }
+            // সম্পূর্ণ টিকিটের কনটেন্ট (শুধু স্ক্রিনে দেখা অংশ না) ধরার জন্য
+            // WebView-কে সাময়িকভাবে পুরো কনটেন্টের সমান উঁচু করে মেপে আঁকা হচ্ছে।
+            val lp = webView.layoutParams
+            lp.height = height
+            webView.layoutParams = lp
+            webView.measure(
+                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY)
+            )
+            webView.layout(0, 0, width, height)
 
-            override fun onLayoutCancelled() {
-                setStatus("প্রিন্ট প্রস্তুতি বাতিল হয়েছে")
-            }
-        }, null)
+            val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            canvas.drawColor(Color.WHITE)
+            webView.draw(canvas)
+            bitmap = bmp
+
+            val pdfDocument = PdfDocument()
+            val pageInfo = PdfDocument.PageInfo.Builder(width, height, 1).create()
+            val page = pdfDocument.startPage(pageInfo)
+            page.canvas.drawBitmap(bmp, 0f, 0f, null)
+            pdfDocument.finishPage(page)
+
+            val jobName = "shohoz_ticket_${System.currentTimeMillis()}"
+            val outFile = File(cacheDir, "$jobName.pdf")
+            FileOutputStream(outFile).use { pdfDocument.writeTo(it) }
+            pdfDocument.close()
+
+            val bytes = outFile.readBytes()
+            sendPdfToPrinter(bytes, "$jobName.pdf")
+            outFile.delete()
+        } catch (e: Exception) {
+            setStatus("প্রিন্ট তৈরি ব্যর্থ: ${e.message}")
+        } finally {
+            bitmap?.recycle()
+            // WebView-কে আগের (স্ক্রিনে দেখানো) উচ্চতায় ফিরিয়ে আনা হচ্ছে
+            val lp = webView.layoutParams
+            lp.height = originalHeight
+            webView.layoutParams = lp
+        }
     }
 
     @Suppress("DEPRECATION")
